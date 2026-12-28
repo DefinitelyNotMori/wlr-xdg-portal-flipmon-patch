@@ -19,7 +19,7 @@ int main(void) {
 	if (!ctx || !eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) {
 		return 77;
 	}
-	GLint orientation;
+	GLint orientation = -1;
 	assert(setup_program(&orientation));
 	uint8_t src[24], actual[24], expected[24];
 	for (unsigned i = 0; i < sizeof(src); i++) {

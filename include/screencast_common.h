@@ -258,7 +258,7 @@ struct xdpw_wlr_output {
 void randname(char *buf);
 struct gbm_device *xdpw_gbm_device_create(drmDevice *device);
 void xdpw_gbm_device_update(struct xdpw_screencast_instance *cast);
-struct xdpw_shm_format *xdpw_shm_10bit_fallback(struct xdpw_screencast_instance *cast);
+struct xdpw_shm_format *xdpw_shm_bgra_fallback(struct xdpw_screencast_instance *cast);
 bool xdpw_transform_required(struct xdpw_screencast_instance *cast);
 struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 	enum buffer_type buffer_type);

@@ -108,22 +108,34 @@ static struct wl_buffer *import_wl_shm_buffer(struct xdpw_screencast_instance *c
 	return buffer;
 }
 
-struct xdpw_shm_format *xdpw_shm_10bit_fallback(struct xdpw_screencast_instance *cast) {
+static enum pixel_conversion bgra_conversion(uint32_t fourcc) {
+	switch (fourcc) {
+	case DRM_FORMAT_BGR888:
+		return RGB24_TO_BGRA;
+	case DRM_FORMAT_RGB888:
+		return BGR24_TO_BGRA;
+	case DRM_FORMAT_ARGB2101010:
+	case DRM_FORMAT_XRGB2101010:
+		return XRGB10_TO_BGRA;
+	case DRM_FORMAT_ABGR2101010:
+	case DRM_FORMAT_XBGR2101010:
+		return XBGR10_TO_BGRA;
+	default:
+		return PIXEL_COPY;
+	}
+}
+
+struct xdpw_shm_format *xdpw_shm_bgra_fallback(struct xdpw_screencast_instance *cast) {
 	if (!cast->target->output) {
 		return NULL;
 	}
 	struct xdpw_shm_format *fmt, *fallback = NULL;
 	wl_array_for_each(fmt, &cast->current_constraints.shm_formats) {
-		switch (fmt->fourcc) {
-		case DRM_FORMAT_ARGB8888:
-		case DRM_FORMAT_XRGB8888:
+		if (fmt->fourcc == DRM_FORMAT_ARGB8888 || fmt->fourcc == DRM_FORMAT_XRGB8888) {
 			return NULL;
-		case DRM_FORMAT_ARGB2101010:
-		case DRM_FORMAT_XRGB2101010:
-		case DRM_FORMAT_ABGR2101010:
-		case DRM_FORMAT_XBGR2101010:
+		}
+		if (bgra_conversion(fmt->fourcc) != PIXEL_COPY) {
 			fallback = fmt;
-			break;
 		}
 	}
 	return fallback;
@@ -163,11 +175,10 @@ struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 			}
 		}
 		if (!fmt && (format == DRM_FORMAT_ARGB8888 || format == DRM_FORMAT_XRGB8888)) {
-			fmt = xdpw_shm_10bit_fallback(cast);
+			fmt = xdpw_shm_bgra_fallback(cast);
 			if (fmt) {
-				buffer->conversion = (fmt->fourcc == DRM_FORMAT_XRGB2101010 ||
-					fmt->fourcc == DRM_FORMAT_ARGB2101010) ? XRGB10_TO_BGRA : XBGR10_TO_BGRA;
-				logprint(DEBUG, "screencast: converting 10-bit SHM to 8-bit BGRA");
+				buffer->conversion = bgra_conversion(fmt->fourcc);
+				logprint(DEBUG, "screencast: converting SHM %08X to BGRA/BGRx", fmt->fourcc);
 			}
 		}
 		if (!fmt) {
@@ -210,15 +221,17 @@ struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 		// Keep compositor damage history in the original buffer across captures.
 		if (buffer->conversion != PIXEL_COPY || xdpw_transform_required(cast)) {
 			int bpp = xdpw_bpp_from_drm_fourcc(format);
-			if (bpp <= 0 || !buffer->width || buffer->width > fmt->stride / bpp) {
+			int dst_bpp = output_bpp(bpp, buffer->conversion);
+			if (bpp <= 0 || !buffer->width || buffer->width > fmt->stride / bpp ||
+					buffer->width > INT32_MAX / buffer->height / dst_bpp) {
 				xdpw_buffer_destroy(buffer);
 				return NULL;
 			}
 			buffer->capture = mmap(NULL, buffer->size[0], PROT_READ, MAP_SHARED, buffer->fd[0], 0);
 			close(buffer->fd[0]);
 			buffer->fd[0] = anonymous_shm_open();
-			buffer->output_stride = cast->pwr_format.size.width * bpp;
-			buffer->size[0] = buffer->width * buffer->height * bpp;
+			buffer->output_stride = cast->pwr_format.size.width * dst_bpp;
+			buffer->size[0] = buffer->width * buffer->height * dst_bpp;
 			if (buffer->capture == MAP_FAILED || buffer->fd[0] < 0 ||
 					ftruncate(buffer->fd[0], buffer->size[0]) < 0) {
 				xdpw_buffer_destroy(buffer);
