@@ -25,9 +25,15 @@ static inline bool flip_y(enum wl_output_transform transform) {
 
 enum pixel_conversion {
 	PIXEL_COPY,
+	RGB24_TO_BGRA,
+	BGR24_TO_BGRA,
 	XRGB10_TO_BGRA,
 	XBGR10_TO_BGRA,
 };
+
+static inline int output_bpp(int bpp, enum pixel_conversion conversion) {
+	return conversion == PIXEL_COPY ? bpp : 4;
+}
 
 // Read the capture buffer in display order, keeping the destination tightly packed.
 static inline void transform_pixels(uint8_t *dst, const uint8_t *src,
@@ -51,7 +57,12 @@ static inline void transform_pixels(uint8_t *dst, const uint8_t *src,
 		const uint8_t *line = src + row * row_step;
 		for (ptrdiff_t col = 0; col < (swap ? height : width); col++) {
 			const uint8_t *pixel = line + col * col_step;
-			if (conversion != PIXEL_COPY) {
+			if (conversion == RGB24_TO_BGRA || conversion == BGR24_TO_BGRA) {
+				dst[0] = pixel[conversion == RGB24_TO_BGRA ? 2 : 0];
+				dst[1] = pixel[1];
+				dst[2] = pixel[conversion == RGB24_TO_BGRA ? 0 : 2];
+				dst[3] = 255;
+			} else if (conversion != PIXEL_COPY) {
 				// DRM [AX][RB]G[BR]2101010 is little-endian. Keep the high
 				// eight bits of each channel and make monitor pixels opaque.
 				uint32_t value = pixel[0] | ((uint32_t)pixel[1] << 8) |
@@ -65,7 +76,7 @@ static inline void transform_pixels(uint8_t *dst, const uint8_t *src,
 			} else {
 				memcpy(dst, pixel, 3);
 			}
-			dst += bpp;
+			dst += output_bpp(bpp, conversion);
 		}
 	}
 }

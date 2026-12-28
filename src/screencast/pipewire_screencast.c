@@ -210,9 +210,8 @@ static void build_formats(struct spa_pod_builder *builder, struct xdpw_screencas
 			build_format(builder, pw_format, width, height, cast->framerate, NULL, 0);
 		}
 	}
-	// Some consumers only accept 8-bit RGB. Prefer native formats and
-	// offer CPU conversion last, only for a 10-bit monitor source.
-	if (xdpw_shm_10bit_fallback(cast)) {
+	// Offer BGRA/BGRx last for clients that cannot consume packed RGB or 10-bit SHM.
+	if (xdpw_shm_bgra_fallback(cast)) {
 		build_format(builder, SPA_VIDEO_FORMAT_BGRA, width, height, cast->framerate, NULL, 0);
 	}
 	xdpw_collect_params(builder, params);
@@ -280,7 +279,7 @@ void xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast) {
 	} else if (!buffer_corrupt && buffer->pixels) {
 		int bpp = xdpw_bpp_from_drm_fourcc(buffer->format);
 		uint32_t width = swaps_axes(transform) ? buffer->height : buffer->width;
-		if (buffer->output_stride != width * bpp) {
+		if (buffer->output_stride != width * output_bpp(bpp, buffer->conversion)) {
 			buffer_corrupt = true;
 			renegotiate = true;
 		} else {

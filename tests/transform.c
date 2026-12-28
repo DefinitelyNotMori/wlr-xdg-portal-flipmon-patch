@@ -15,6 +15,16 @@ int main(void) {
 	const uint8_t reversed[] = { 0, 128, 255, 255, 255, 0, 0, 255 };
 	assert(memcmp(result, reversed, sizeof(result)) == 0);
 
+	// BG24 capture stores RGB bytes. Rotate 180 degrees and skip row padding.
+	const uint8_t rgb[] = {1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12};
+	const uint8_t rotated[] = {12, 11, 10, 255, 9, 8, 7, 255, 6, 5, 4, 255, 3, 2, 1, 255};
+	uint8_t expanded[16];
+	transform_pixels(expanded, rgb, 2, 2, 8, 3, WL_OUTPUT_TRANSFORM_180, false, RGB24_TO_BGRA);
+	assert(memcmp(expanded, rotated, sizeof(expanded)) == 0);
+	transform_pixels(expanded, rgb, 2, 2, 8, 3, WL_OUTPUT_TRANSFORM_NORMAL, false, BGR24_TO_BGRA);
+	const uint8_t opaque[] = {1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255};
+	assert(memcmp(expanded, opaque, sizeof(expanded)) == 0);
+
 	// Two rows of three pixels: ABC, DEF.
 	const char *expected[] = {
 		[WL_OUTPUT_TRANSFORM_NORMAL] = "ABCDEF",
