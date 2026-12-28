@@ -622,12 +622,8 @@ int xdpw_wlr_screencopy_init(struct xdpw_state *state) {
 
 		logprint(DEBUG, "wayland: dmabuf_feedback listeners run");
 
-		// make sure we have a gbm device
 		if (!ctx->gbm) {
-			ctx->gbm = xdpw_gbm_device_create(NULL);
-			if (!ctx->gbm) {
-				logprint(ERROR, "System doesn't support gbm!");
-			}
+			logprint(WARN, "wlroots: no GBM device, using SHM");
 		}
 	} else {
 		logprint(ERROR, "Compositor supports neither ext_image_copy_capture or wlr_screencopy!");

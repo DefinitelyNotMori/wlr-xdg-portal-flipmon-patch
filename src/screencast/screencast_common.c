@@ -10,6 +10,7 @@
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
 
 #include "logger.h"
+#include "gpu_transform.h"
 
 void randname(char *buf) {
 	struct timespec ts;
@@ -37,7 +38,11 @@ struct gbm_device *xdpw_gbm_device_create(drmDevice *device) {
 		return NULL;
 	}
 
-	return gbm_create_device(fd);
+	struct gbm_device *gbm = gbm_create_device(fd);
+	if (!gbm) {
+		close(fd);
+	}
+	return gbm;
 }
 
 void xdpw_gbm_device_update(struct xdpw_screencast_instance *cast) {
@@ -103,18 +108,30 @@ static struct wl_buffer *import_wl_shm_buffer(struct xdpw_screencast_instance *c
 	return buffer;
 }
 
-bool xdpw_transform_required(struct xdpw_screencast_instance *cast) {
-	if (!cast->target->output || (cast->current_frame.transformation == WL_OUTPUT_TRANSFORM_NORMAL &&
-			!cast->current_frame.y_invert)) {
-		return false;
+struct xdpw_shm_format *xdpw_shm_10bit_fallback(struct xdpw_screencast_instance *cast) {
+	if (!cast->target->output) {
+		return NULL;
 	}
-	struct xdpw_shm_format *fmt;
+	struct xdpw_shm_format *fmt, *fallback = NULL;
 	wl_array_for_each(fmt, &cast->current_constraints.shm_formats) {
-		if (xdpw_bpp_from_drm_fourcc(fmt->fourcc) > 0) {
-			return true;
+		switch (fmt->fourcc) {
+		case DRM_FORMAT_ARGB8888:
+		case DRM_FORMAT_XRGB8888:
+			return NULL;
+		case DRM_FORMAT_ARGB2101010:
+		case DRM_FORMAT_XRGB2101010:
+		case DRM_FORMAT_ABGR2101010:
+		case DRM_FORMAT_XBGR2101010:
+			fallback = fmt;
+			break;
 		}
 	}
-	return false;
+	return fallback;
+}
+
+bool xdpw_transform_required(struct xdpw_screencast_instance *cast) {
+	return cast->target->output && (cast->current_frame.transformation != WL_OUTPUT_TRANSFORM_NORMAL ||
+		cast->current_frame.y_invert);
 }
 
 struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
@@ -132,21 +149,35 @@ struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 
 	switch (buffer_type) {
 	case WL_SHM:;
-		struct xdpw_shm_format *fmt;
-		bool found = false;
-		wl_array_for_each(fmt, &cast->current_constraints.shm_formats) {
-			if (fmt->fourcc == format) {
-				found = true;
+		// PipeWire may select the opaque alias advertised for an alpha format.
+		// The compositor still requires its original fourcc and stride.
+		struct xdpw_shm_format *candidate, *fmt = NULL;
+		wl_array_for_each(candidate, &cast->current_constraints.shm_formats) {
+			if (candidate->fourcc == format) {
+				fmt = candidate;
 				break;
 			}
+			if (xdpw_format_pw_strip_alpha(xdpw_format_pw_from_drm_fourcc(candidate->fourcc)) ==
+					cast->pwr_format.format) {
+				fmt = candidate;
+			}
 		}
-		if (!found) {
+		if (!fmt && (format == DRM_FORMAT_ARGB8888 || format == DRM_FORMAT_XRGB8888)) {
+			fmt = xdpw_shm_10bit_fallback(cast);
+			if (fmt) {
+				buffer->conversion = (fmt->fourcc == DRM_FORMAT_XRGB2101010 ||
+					fmt->fourcc == DRM_FORMAT_ARGB2101010) ? XRGB10_TO_BGRA : XBGR10_TO_BGRA;
+				logprint(DEBUG, "screencast: converting 10-bit SHM to 8-bit BGRA");
+			}
+		}
+		if (!fmt) {
 			logprint(ERROR, "xdpw: unable to find format: %d", format);
 			xdpw_buffer_destroy(buffer);
 			return NULL;
-
 		}
 
+		format = fmt->fourcc;
+		buffer->format = format;
 		if (!buffer->height || !fmt->stride || fmt->stride > INT32_MAX / buffer->height) {
 			xdpw_buffer_destroy(buffer);
 			return NULL;
@@ -177,7 +208,7 @@ struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 		}
 
 		// Keep compositor damage history in the original buffer across captures.
-		if (xdpw_transform_required(cast)) {
+		if (buffer->conversion != PIXEL_COPY || xdpw_transform_required(cast)) {
 			int bpp = xdpw_bpp_from_drm_fourcc(format);
 			if (bpp <= 0 || !buffer->width || buffer->width > fmt->stride / bpp) {
 				xdpw_buffer_destroy(buffer);
@@ -226,6 +257,9 @@ struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 			return NULL;
 		}
 		buffer->plane_count = gbm_bo_get_plane_count(bo);
+		for (int plane = 0; plane < buffer->plane_count; plane++) {
+			buffer->fd[plane] = -1;
+		}
 
 		struct zwp_linux_buffer_params_v1 *params;
 		params = zwp_linux_dmabuf_v1_create_params(cast->ctx->linux_dmabuf);
@@ -236,7 +270,9 @@ struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 			return NULL;
 		}
 
-		buffer->modifier = gbm_bo_get_modifier(bo);
+		// Keep implicit negotiation implicit even when GBM reports an explicit
+		// layout. The compositor may only have offered DRM_FORMAT_MOD_INVALID.
+		buffer->modifier = cast->pwr_format.modifier;
 		for (int plane = 0; plane < buffer->plane_count; plane++) {
 			buffer->size[plane] = 0;
 			buffer->stride[plane] = gbm_bo_get_stride_for_plane(bo, plane);
@@ -266,12 +302,18 @@ struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 			xdpw_buffer_destroy(buffer);
 			return NULL;
 		}
+		if (xdpw_transform_required(cast) && !xdpw_gpu_attach(cast, buffer)) {
+			logprint(WARN, "screencast: DMA-BUF transform setup failed");
+			xdpw_buffer_destroy(buffer);
+			return NULL;
+		}
 	}
 
 	return buffer;
 }
 
 void xdpw_buffer_destroy(struct xdpw_buffer *buffer) {
+	xdpw_gpu_detach(buffer);
 	if (buffer->capture && buffer->capture != MAP_FAILED) {
 		munmap(buffer->capture, buffer->stride[0] * buffer->height);
 	}

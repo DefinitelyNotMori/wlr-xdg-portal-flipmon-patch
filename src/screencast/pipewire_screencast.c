@@ -1,4 +1,5 @@
 #include "pipewire_screencast.h"
+#include "pipewire_params.h"
 
 #include <pipewire/pipewire.h>
 #include <spa/buffer/meta.h>
@@ -20,6 +21,7 @@
 #include "xdpw.h"
 #include "logger.h"
 #include "transform.h"
+#include "gpu_transform.h"
 
 #define DAMAGE_REGION_COUNT 16
 
@@ -143,17 +145,12 @@ static void build_modifierlist(struct xdpw_screencast_instance *cast,
 		return;
 	}
 	*modifiers = calloc(*modifier_count, sizeof(uint64_t));
+	if (!*modifiers) {
+		*modifier_count = 0;
+		return;
+	}
 	xdpw_query_dmabuf_modifiers(cast, drm_format, *modifiers, *modifier_count);
 	logprint(INFO, "wlroots: num_modififiers %d", *modifier_count);
-}
-
-static void add_pod(struct wl_array *params, const struct spa_pod *pod) {
-	if (pod != NULL) {
-		const struct spa_pod **entry = wl_array_add(params, sizeof(**entry));
-		if (entry != NULL) {
-			*entry = pod;
-		}
-	}
 }
 
 static void build_formats(struct spa_pod_builder *builder, struct xdpw_screencast_instance *cast,
@@ -166,7 +163,8 @@ static void build_formats(struct spa_pod_builder *builder, struct xdpw_screencas
 		width = cast->current_constraints.height;
 		height = cast->current_constraints.width;
 	}
-	if (!convert && !cast->avoid_dmabufs) {
+	if (cast->ctx->gbm && cast->ctx->linux_dmabuf && !cast->avoid_dmabufs &&
+			(!convert || xdpw_gpu_prepare(cast))) {
 		uint32_t last_format = DRM_FORMAT_INVALID;
 		struct xdpw_format_modifier_pair *fm_pair;
 		wl_array_for_each(fm_pair, &cast->current_constraints.dmabuf_format_modifier_pairs) {
@@ -182,10 +180,23 @@ static void build_formats(struct spa_pod_builder *builder, struct xdpw_screencas
 			uint32_t modifier_count;
 			uint64_t *modifiers = NULL;
 			build_modifierlist(cast, fm_pair->fourcc, &modifiers, &modifier_count);
+			if (convert) {
+				// Both EGL images must be single-plane RGB with explicit linear layout.
+				bool linear = false;
+				for (uint32_t i = 0; i < modifier_count; i++) {
+					linear |= modifiers[i] == DRM_FORMAT_MOD_LINEAR;
+				}
+				modifier_count = 0;
+				if (linear && xdpw_bpp_from_drm_fourcc(fm_pair->fourcc) == 4 &&
+						gbm_device_get_format_modifier_plane_count(cast->ctx->gbm,
+							fm_pair->fourcc, DRM_FORMAT_MOD_LINEAR) == 1) {
+					modifiers[0] = DRM_FORMAT_MOD_LINEAR;
+					modifier_count = 1;
+				}
+			}
 			if (modifier_count > 0) {
-				add_pod(params, build_format(builder, pw_format,
-						cast->current_constraints.width, cast->current_constraints.height,
-						cast->framerate, modifiers, modifier_count));
+				build_format(builder, pw_format, width, height,
+						cast->framerate, modifiers, modifier_count);
 			}
 			free(modifiers);
 		}
@@ -196,16 +207,22 @@ static void build_formats(struct spa_pod_builder *builder, struct xdpw_screencas
 		enum spa_video_format pw_format = xdpw_format_pw_from_drm_fourcc(format->fourcc);
 		if (pw_format != SPA_VIDEO_FORMAT_UNKNOWN &&
 				(!convert || xdpw_bpp_from_drm_fourcc(format->fourcc) > 0)) {
-			add_pod(params, build_format(builder, pw_format, width, height, cast->framerate, NULL, 0));
+			build_format(builder, pw_format, width, height, cast->framerate, NULL, 0);
 		}
 	}
+	// Some consumers only accept 8-bit RGB. Prefer native formats and
+	// offer CPU conversion last, only for a 10-bit monitor source.
+	if (xdpw_shm_10bit_fallback(cast)) {
+		build_format(builder, SPA_VIDEO_FORMAT_BGRA, width, height, cast->framerate, NULL, 0);
+	}
+	xdpw_collect_params(builder, params);
 }
 
 static bool has_drm_fourcc(struct xdpw_screencast_instance *cast, uint32_t format) {
 	if (format == DRM_FORMAT_INVALID) {
 		return false;
 	}
-	if (!cast->avoid_dmabufs) {
+	if (cast->ctx->gbm && cast->ctx->linux_dmabuf && !cast->avoid_dmabufs) {
 		struct xdpw_format_modifier_pair *fm_pair;
 		wl_array_for_each(fm_pair, &cast->current_constraints.dmabuf_format_modifier_pairs) {
 			if (fm_pair->fourcc == format) {
@@ -246,7 +263,21 @@ void xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast) {
 	struct xdpw_buffer *buffer = cast->current_frame.xdpw_buffer;
 	uint32_t transform = cast->current_frame.transformation;
 	bool renegotiate = false;
-	if (!buffer_corrupt && buffer->pixels) {
+	if (!buffer_corrupt && buffer->gpu) {
+		uint32_t width = swaps_axes(transform) ? buffer->height : buffer->width;
+		uint32_t height = swaps_axes(transform) ? buffer->width : buffer->height;
+		if (buffer->output_width != width || buffer->output_height != height) {
+			buffer_corrupt = true;
+			renegotiate = true;
+		} else if (!xdpw_gpu_draw(buffer, transform, cast->current_frame.y_invert)) {
+			logprint(WARN, "screencast: GPU transform failed, switching to SHM");
+			cast->avoid_dmabufs = true;
+			buffer_corrupt = true;
+			renegotiate = true;
+		} else {
+			transform = WL_OUTPUT_TRANSFORM_NORMAL;
+		}
+	} else if (!buffer_corrupt && buffer->pixels) {
 		int bpp = xdpw_bpp_from_drm_fourcc(buffer->format);
 		uint32_t width = swaps_axes(transform) ? buffer->height : buffer->width;
 		if (buffer->output_stride != width * bpp) {
@@ -254,7 +285,7 @@ void xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast) {
 			renegotiate = true;
 		} else {
 			transform_pixels(buffer->pixels, buffer->capture, buffer->width, buffer->height,
-				buffer->stride[0], bpp, transform, cast->current_frame.y_invert);
+				buffer->stride[0], bpp, transform, cast->current_frame.y_invert, buffer->conversion);
 			transform = WL_OUTPUT_TRANSFORM_NORMAL;
 		}
 	} else if (!buffer_corrupt && xdpw_transform_required(cast)) {
@@ -290,7 +321,7 @@ void xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast) {
 		// Capture damage is in untransformed buffer coordinates.
 		struct xdpw_frame_damage full = {0, 0, cast->pwr_format.size.width, cast->pwr_format.size.height};
 		struct wl_array regions = cast->current_frame.damage;
-		if (buffer->pixels) {
+		if (buffer->pixels || buffer->gpu) {
 			regions = (struct wl_array){ .data = &full, .size = sizeof(full) };
 		}
 		wl_array_for_each(fdamage, &regions) {
@@ -374,7 +405,7 @@ void pwr_update_stream_param(struct xdpw_screencast_instance *cast) {
 	}
 	uint8_t params_buffer[2048];
 	struct spa_pod_dynamic_builder builder;
-	spa_pod_dynamic_builder_init(&builder, params_buffer, sizeof(params_buffer[0]), 2048);
+	spa_pod_dynamic_builder_init(&builder, params_buffer, sizeof(params_buffer), 2048);
 
 	struct wl_array params;
 	wl_array_init(&params);
@@ -424,6 +455,13 @@ static void pwr_handle_stream_state_changed(void *data,
 		cast->pwr_stream_state = true;
 		pw_stream_trigger_process(cast->stream);
 		break;
+	case PW_STREAM_STATE_ERROR:
+		logprint(ERROR, "pipewire: node %u failed (%ux%u, transform %u): %s",
+			cast->node_id, cast->current_constraints.width, cast->current_constraints.height,
+			cast->current_frame.transformation, error ? error : "unknown error");
+		cast->pwr_stream_state = false;
+		pwr_disarm_process_retry(cast);
+		break;
 	case PW_STREAM_STATE_PAUSED:
 		if (old == PW_STREAM_STATE_STREAMING && cast->current_frame.pw_buffer) {
 			xdpw_pwr_enqueue_buffer(cast);
@@ -447,7 +485,14 @@ static void pwr_handle_stream_param_changed(void *data, uint32_t id,
 	uint32_t blocks;
 	uint32_t data_type;
 
-	if (!param || id != SPA_PARAM_Format) {
+	if (id != SPA_PARAM_Format) {
+		return;
+	}
+	if (cast->prepared_buffer) {
+		xdpw_buffer_destroy(cast->prepared_buffer);
+		cast->prepared_buffer = NULL;
+	}
+	if (!param) {
 		return;
 	}
 
@@ -489,7 +534,13 @@ static void pwr_handle_stream_param_changed(void *data, uint32_t id,
 			if (bo) {
 				modifier = gbm_bo_get_modifier(bo);
 				gbm_bo_destroy(bo);
-				goto fixate_format;
+				for (uint32_t i = 0; i < n_modifiers; i++) {
+					if (modifiers[i] == modifier) {
+						goto fixate_format;
+					}
+				}
+				// GBM may resolve an implicit layout to a modifier the peer
+				// never offered. Retry with the implicit API in that case.
 			}
 
 			logprint(INFO, "pipewire: unable to allocate a dmabuf with modifiers. Falling back to the old api");
@@ -528,8 +579,8 @@ static void pwr_handle_stream_param_changed(void *data, uint32_t id,
 
 fixate_format:
 
-			add_pod(&params, fixate_format(&builder.b, cast->pwr_format.format,
-						cast->current_constraints.width, cast->current_constraints.height, cast->framerate, &modifier));
+			fixate_format(&builder.b, cast->pwr_format.format,
+					cast->pwr_format.size.width, cast->pwr_format.size.height, cast->framerate, &modifier);
 
 			build_formats(&builder.b, cast, &params);
 
@@ -539,11 +590,32 @@ fixate_format:
 			return;
 		}
 
-		if (cast->pwr_format.modifier == DRM_FORMAT_MOD_INVALID) {
-			blocks = 1;
-		} else {
-			blocks = gbm_device_get_format_modifier_plane_count(cast->ctx->gbm,
+		int planes = cast->pwr_format.modifier == DRM_FORMAT_MOD_INVALID ? 1 :
+			gbm_device_get_format_modifier_plane_count(cast->ctx->gbm,
 				fourcc, cast->pwr_format.modifier);
+		if (planes <= 0 || planes > GBM_MAX_PLANES) {
+			logprint(WARN, "pipewire: unsupported DMA-BUF plane count %d, retrying with SHM", planes);
+			cast->avoid_dmabufs = true;
+			spa_pod_dynamic_builder_clean(&builder);
+			wl_array_release(&params);
+			pwr_update_stream_param(cast);
+			return;
+		}
+		blocks = planes;
+
+		// Check allocation, EGL import and renderability before committing to
+		// a buffer pool. Reuse this first pair when PipeWire requests buffers.
+		if (xdpw_transform_required(cast)) {
+			cast->prepared_buffer = xdpw_buffer_create(cast, DMABUF);
+			if (!cast->prepared_buffer) {
+				logprint(WARN, "pipewire: GPU transform unavailable, retrying with SHM");
+				cast->avoid_dmabufs = true;
+				spa_pod_dynamic_builder_clean(&builder);
+				wl_array_release(&params);
+				pwr_update_stream_param(cast);
+				return;
+			}
+			logprint(DEBUG, "pipewire: using GLES for monitor transform");
 		}
 	} else {
 		cast->buffer_type = WL_SHM;
@@ -558,26 +630,27 @@ fixate_format:
 	logprint(DEBUG, "pipewire: size: (%u, %u)", cast->pwr_format.size.width, cast->pwr_format.size.height);
 	logprint(DEBUG, "pipewire: max_framerate: (%u / %u)", cast->pwr_format.max_framerate.num, cast->pwr_format.max_framerate.denom);
 
-	add_pod(&params, build_buffer(&builder.b, blocks, 0, 0, data_type));
+	build_buffer(&builder.b, blocks, 0, 0, data_type);
 
-	add_pod(&params, spa_pod_builder_add_object(&builder.b,
+	spa_pod_builder_add_object(&builder.b,
 		SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
 		SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
-		SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header))));
+		SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
 
-	add_pod(&params, spa_pod_builder_add_object(&builder.b,
+	spa_pod_builder_add_object(&builder.b,
 		SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
 		SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoTransform),
-		SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_videotransform))));
+		SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_videotransform)));
 
-	add_pod(&params, spa_pod_builder_add_object(&builder.b,
+	spa_pod_builder_add_object(&builder.b,
 		SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
 		SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoDamage),
 		SPA_PARAM_META_size, SPA_POD_CHOICE_RANGE_Int(
 			sizeof(struct spa_meta_region) * DAMAGE_REGION_COUNT,
 			sizeof(struct spa_meta_region) * 1,
-			sizeof(struct spa_meta_region) * DAMAGE_REGION_COUNT)));
+			sizeof(struct spa_meta_region) * DAMAGE_REGION_COUNT));
 
+	xdpw_collect_params(&builder.b, &params);
 	pw_stream_update_params(stream, params.data, params.size / sizeof(struct spa_pod *));
 	spa_pod_dynamic_builder_clean(&builder);
 	wl_array_release(&params);
@@ -611,7 +684,11 @@ static void pwr_handle_stream_add_buffer(void *data, struct pw_buffer *buffer) {
 
 	logprint(TRACE, "pipewire: selected buffertype %u", t);
 
-	struct xdpw_buffer *xdpw_buffer = xdpw_buffer_create(cast, cast->buffer_type);
+	struct xdpw_buffer *xdpw_buffer = cast->prepared_buffer;
+	cast->prepared_buffer = NULL;
+	if (!xdpw_buffer) {
+		xdpw_buffer = xdpw_buffer_create(cast, cast->buffer_type);
+	}
 	if (xdpw_buffer == NULL) {
 		logprint(ERROR, "pipewire: failed to create xdpw buffer");
 		xdpw_screencast_instance_destroy(cast);
@@ -728,7 +805,7 @@ static const struct pw_stream_events pwr_stream_events = {
 	.process = pwr_handle_stream_on_process,
 };
 
-void xdpw_pwr_stream_create(struct xdpw_screencast_instance *cast) {
+int xdpw_pwr_stream_create(struct xdpw_screencast_instance *cast) {
 	struct xdpw_screencast_context *ctx = cast->ctx;
 	struct xdpw_state *state = ctx->state;
 
@@ -750,7 +827,7 @@ void xdpw_pwr_stream_create(struct xdpw_screencast_instance *cast) {
 
 	if (!cast->stream) {
 		logprint(ERROR, "pipewire: failed to create stream");
-		abort();
+		return -EIO;
 	}
 	cast->pwr_stream_state = false;
 
@@ -759,7 +836,7 @@ void xdpw_pwr_stream_create(struct xdpw_screencast_instance *cast) {
 	pw_stream_add_listener(cast->stream, &cast->stream_listener,
 		&pwr_stream_events, cast);
 
-	pw_stream_connect(cast->stream,
+	int ret = params.size == 0 ? -ENOTSUP : pw_stream_connect(cast->stream,
 		PW_DIRECTION_OUTPUT,
 		PW_ID_ANY,
 		(PW_STREAM_FLAG_ALLOC_BUFFERS |
@@ -768,6 +845,11 @@ void xdpw_pwr_stream_create(struct xdpw_screencast_instance *cast) {
 
 	spa_pod_dynamic_builder_clean(&builder);
 	wl_array_release(&params);
+	if (ret < 0) {
+		logprint(ERROR, "pipewire: cannot start stream: %s", spa_strerror(ret));
+		xdpw_pwr_stream_destroy(cast);
+	}
+	return ret;
 }
 
 void xdpw_pwr_stream_destroy(struct xdpw_screencast_instance *cast) {
@@ -783,12 +865,13 @@ void xdpw_pwr_stream_destroy(struct xdpw_screencast_instance *cast) {
 }
 
 static void on_core_error(void *data, uint32_t id, int seq, int res, const char* message) {
-	// If our pipewire connection drops then we won't be able to actually
-	// do a screencast.  Exit the process so someone restarts us and the
-	// new xdpw can reconnect to pipewire.
-	logprint(ERROR, "pipewire: fatal error event from core: id=%u seq=%d res=%d (%s): %s",
-		id, seq, res, spa_strerror(res), message);
-	exit(1);
+	// The core listener also receives errors for individual objects.
+	// Only a broken core connection requires restarting the portal.
+	logprint(ERROR, "pipewire: object id=%u seq=%d res=%d (%s): %s",
+		id, seq, res, spa_strerror(res), message ? message : "unknown error");
+	if (id == PW_ID_CORE && res == -EPIPE) {
+		exit(EXIT_FAILURE);
+	}
 }
 
 static const struct pw_core_events core_events = {

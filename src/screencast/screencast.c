@@ -1,4 +1,5 @@
 #include "screencast.h"
+#include "gpu_transform.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -122,6 +123,10 @@ void xdpw_screencast_instance_destroy(struct xdpw_screencast_instance *cast) {
 	free(cast->target);
 	wl_list_remove(&cast->link);
 	xdpw_pwr_stream_destroy(cast);
+	if (cast->prepared_buffer) {
+		xdpw_buffer_destroy(cast->prepared_buffer);
+	}
+	xdpw_gpu_destroy(cast->gpu);
 	assert(wl_list_length(&cast->buffer_list) == 0);
 	wl_array_release(&cast->current_frame.damage);
 
@@ -238,7 +243,10 @@ int xdpw_screencast_start(struct xdpw_screencast_instance *cast) {
 		return ret;
 	}
 
-	xdpw_pwr_stream_create(cast);
+	ret = xdpw_pwr_stream_create(cast);
+	if (ret < 0) {
+		return ret;
+	}
 
 	cast->initialized = true;
 	return 0;
@@ -606,7 +614,12 @@ static int method_screencast_start(sd_bus_message *msg, void *data,
 	}
 
 	while (cast->node_id == SPA_ID_INVALID) {
-		int ret = pw_loop_iterate(state->pw_loop, 0);
+		const char *error = NULL;
+		if (pw_stream_get_state(cast->stream, &error) == PW_STREAM_STATE_ERROR) {
+			logprint(ERROR, "pipewire: stream setup failed: %s", error ? error : "unknown error");
+			return -EIO;
+		}
+		int ret = pw_loop_iterate(state->pw_loop, 100);
 		if (ret < 0) {
 			logprint(ERROR, "pipewire_loop_iterate failed: %s", spa_strerror(ret));
 			return ret;
