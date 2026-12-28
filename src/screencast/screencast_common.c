@@ -108,6 +108,27 @@ static struct wl_buffer *import_wl_shm_buffer(struct xdpw_screencast_instance *c
 	return buffer;
 }
 
+struct xdpw_shm_format *xdpw_shm_10bit_fallback(struct xdpw_screencast_instance *cast) {
+	if (!cast->target->output) {
+		return NULL;
+	}
+	struct xdpw_shm_format *fmt, *fallback = NULL;
+	wl_array_for_each(fmt, &cast->current_constraints.shm_formats) {
+		switch (fmt->fourcc) {
+		case DRM_FORMAT_ARGB8888:
+		case DRM_FORMAT_XRGB8888:
+			return NULL;
+		case DRM_FORMAT_ARGB2101010:
+		case DRM_FORMAT_XRGB2101010:
+		case DRM_FORMAT_ABGR2101010:
+		case DRM_FORMAT_XBGR2101010:
+			fallback = fmt;
+			break;
+		}
+	}
+	return fallback;
+}
+
 bool xdpw_transform_required(struct xdpw_screencast_instance *cast) {
 	return cast->target->output && (cast->current_frame.transformation != WL_OUTPUT_TRANSFORM_NORMAL ||
 		cast->current_frame.y_invert);
@@ -139,6 +160,14 @@ struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 			if (xdpw_format_pw_strip_alpha(xdpw_format_pw_from_drm_fourcc(candidate->fourcc)) ==
 					cast->pwr_format.format) {
 				fmt = candidate;
+			}
+		}
+		if (!fmt && (format == DRM_FORMAT_ARGB8888 || format == DRM_FORMAT_XRGB8888)) {
+			fmt = xdpw_shm_10bit_fallback(cast);
+			if (fmt) {
+				buffer->conversion = (fmt->fourcc == DRM_FORMAT_XRGB2101010 ||
+					fmt->fourcc == DRM_FORMAT_ARGB2101010) ? XRGB10_TO_BGRA : XBGR10_TO_BGRA;
+				logprint(DEBUG, "screencast: converting 10-bit SHM to 8-bit BGRA");
 			}
 		}
 		if (!fmt) {
@@ -179,7 +208,7 @@ struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 		}
 
 		// Keep compositor damage history in the original buffer across captures.
-		if (xdpw_transform_required(cast)) {
+		if (buffer->conversion != PIXEL_COPY || xdpw_transform_required(cast)) {
 			int bpp = xdpw_bpp_from_drm_fourcc(format);
 			if (bpp <= 0 || !buffer->width || buffer->width > fmt->stride / bpp) {
 				xdpw_buffer_destroy(buffer);

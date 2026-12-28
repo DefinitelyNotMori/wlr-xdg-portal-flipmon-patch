@@ -210,6 +210,11 @@ static void build_formats(struct spa_pod_builder *builder, struct xdpw_screencas
 			build_format(builder, pw_format, width, height, cast->framerate, NULL, 0);
 		}
 	}
+	// Some consumers only accept 8-bit RGB. Prefer native formats and
+	// offer CPU conversion last, only for a 10-bit monitor source.
+	if (xdpw_shm_10bit_fallback(cast)) {
+		build_format(builder, SPA_VIDEO_FORMAT_BGRA, width, height, cast->framerate, NULL, 0);
+	}
 	xdpw_collect_params(builder, params);
 }
 
@@ -280,7 +285,7 @@ void xdpw_pwr_enqueue_buffer(struct xdpw_screencast_instance *cast) {
 			renegotiate = true;
 		} else {
 			transform_pixels(buffer->pixels, buffer->capture, buffer->width, buffer->height,
-				buffer->stride[0], bpp, transform, cast->current_frame.y_invert);
+				buffer->stride[0], bpp, transform, cast->current_frame.y_invert, buffer->conversion);
 			transform = WL_OUTPUT_TRANSFORM_NORMAL;
 		}
 	} else if (!buffer_corrupt && xdpw_transform_required(cast)) {
@@ -449,6 +454,13 @@ static void pwr_handle_stream_state_changed(void *data,
 	case PW_STREAM_STATE_STREAMING:
 		cast->pwr_stream_state = true;
 		pw_stream_trigger_process(cast->stream);
+		break;
+	case PW_STREAM_STATE_ERROR:
+		logprint(ERROR, "pipewire: node %u failed (%ux%u, transform %u): %s",
+			cast->node_id, cast->current_constraints.width, cast->current_constraints.height,
+			cast->current_frame.transformation, error ? error : "unknown error");
+		cast->pwr_stream_state = false;
+		pwr_disarm_process_retry(cast);
 		break;
 	case PW_STREAM_STATE_PAUSED:
 		if (old == PW_STREAM_STATE_STREAMING && cast->current_frame.pw_buffer) {
@@ -853,12 +865,13 @@ void xdpw_pwr_stream_destroy(struct xdpw_screencast_instance *cast) {
 }
 
 static void on_core_error(void *data, uint32_t id, int seq, int res, const char* message) {
-	// If our pipewire connection drops then we won't be able to actually
-	// do a screencast.  Exit the process so someone restarts us and the
-	// new xdpw can reconnect to pipewire.
-	logprint(ERROR, "pipewire: fatal error event from core: id=%u seq=%d res=%d (%s): %s",
-		id, seq, res, spa_strerror(res), message);
-	exit(1);
+	// The core listener also receives errors for individual objects.
+	// Only a broken core connection requires restarting the portal.
+	logprint(ERROR, "pipewire: object id=%u seq=%d res=%d (%s): %s",
+		id, seq, res, spa_strerror(res), message ? message : "unknown error");
+	if (id == PW_ID_CORE && res == -EPIPE) {
+		exit(EXIT_FAILURE);
+	}
 }
 
 static const struct pw_core_events core_events = {

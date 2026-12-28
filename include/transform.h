@@ -23,10 +23,16 @@ static inline bool flip_y(enum wl_output_transform transform) {
 		transform == WL_OUTPUT_TRANSFORM_FLIPPED_270;
 }
 
+enum pixel_conversion {
+	PIXEL_COPY,
+	XRGB10_TO_BGRA,
+	XBGR10_TO_BGRA,
+};
+
 // Read the capture buffer in display order, keeping the destination tightly packed.
 static inline void transform_pixels(uint8_t *dst, const uint8_t *src,
 		uint32_t width, uint32_t height, size_t stride, int bpp,
-		enum wl_output_transform transform, bool y_invert) {
+		enum wl_output_transform transform, bool y_invert, enum pixel_conversion conversion) {
 	bool swap = swaps_axes(transform);
 	bool reverse_x = flip_x(transform);
 	bool reverse_y = flip_y(transform) ^ y_invert;
@@ -45,7 +51,16 @@ static inline void transform_pixels(uint8_t *dst, const uint8_t *src,
 		const uint8_t *line = src + row * row_step;
 		for (ptrdiff_t col = 0; col < (swap ? height : width); col++) {
 			const uint8_t *pixel = line + col * col_step;
-			if (bpp == 4) {
+			if (conversion != PIXEL_COPY) {
+				// DRM [AX][RB]G[BR]2101010 is little-endian. Keep the high
+				// eight bits of each channel and make monitor pixels opaque.
+				uint32_t value = pixel[0] | ((uint32_t)pixel[1] << 8) |
+					((uint32_t)pixel[2] << 16) | ((uint32_t)pixel[3] << 24);
+				dst[0] = value >> (conversion == XRGB10_TO_BGRA ? 2 : 22);
+				dst[1] = value >> 12;
+				dst[2] = value >> (conversion == XRGB10_TO_BGRA ? 22 : 2);
+				dst[3] = 255;
+			} else if (bpp == 4) {
 				memcpy(dst, pixel, 4);
 			} else {
 				memcpy(dst, pixel, 3);

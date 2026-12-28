@@ -8,6 +8,7 @@
 #include <xf86drm.h>
 
 #include "fps_limit.h"
+#include "transform.h"
 
 // Backend implements ScreenCast v6:
 //   v4 restore tokens, v5 mapping_id, v6 pipewire-serial.
@@ -93,6 +94,7 @@ struct xdpw_buffer {
 	uint32_t output_width, output_height;
 	uint8_t *capture;
 	uint8_t *pixels;
+	enum pixel_conversion conversion;
 	uint32_t output_stride;
 };
 
@@ -256,6 +258,7 @@ struct xdpw_wlr_output {
 void randname(char *buf);
 struct gbm_device *xdpw_gbm_device_create(drmDevice *device);
 void xdpw_gbm_device_update(struct xdpw_screencast_instance *cast);
+struct xdpw_shm_format *xdpw_shm_10bit_fallback(struct xdpw_screencast_instance *cast);
 bool xdpw_transform_required(struct xdpw_screencast_instance *cast);
 struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 	enum buffer_type buffer_type);

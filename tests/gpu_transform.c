@@ -45,7 +45,7 @@ int main(void) {
 			assert(draw_transform(orientation, framebuffer, texture, w, h, t, invert));
 			glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, actual);
 			assert(glGetError() == GL_NO_ERROR);
-			transform_pixels(expected, src, 3, 2, 12, 4, t, invert);
+			transform_pixels(expected, src, 3, 2, 12, 4, t, invert, PIXEL_COPY);
 			assert(memcmp(actual, expected, sizeof(actual)) == 0);
 		}
 	}
