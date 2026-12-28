@@ -11,18 +11,25 @@ static inline bool swaps_axes(enum wl_output_transform transform) {
 	return transform & 1;
 }
 
+static inline bool flip_x(enum wl_output_transform transform) {
+	return transform == WL_OUTPUT_TRANSFORM_270 ||
+		transform == WL_OUTPUT_TRANSFORM_180 || transform == WL_OUTPUT_TRANSFORM_FLIPPED ||
+		transform == WL_OUTPUT_TRANSFORM_FLIPPED_270;
+}
+
+static inline bool flip_y(enum wl_output_transform transform) {
+	return transform == WL_OUTPUT_TRANSFORM_180 ||
+		transform == WL_OUTPUT_TRANSFORM_90 || transform == WL_OUTPUT_TRANSFORM_FLIPPED_180 ||
+		transform == WL_OUTPUT_TRANSFORM_FLIPPED_270;
+}
+
 // Read the capture buffer in display order, keeping the destination tightly packed.
 static inline void transform_pixels(uint8_t *dst, const uint8_t *src,
 		uint32_t width, uint32_t height, size_t stride, int bpp,
 		enum wl_output_transform transform, bool y_invert) {
 	bool swap = swaps_axes(transform);
-	bool reverse_x = transform == WL_OUTPUT_TRANSFORM_270 ||
-		transform == WL_OUTPUT_TRANSFORM_180 || transform == WL_OUTPUT_TRANSFORM_FLIPPED ||
-		transform == WL_OUTPUT_TRANSFORM_FLIPPED_270;
-	bool reverse_y = transform == WL_OUTPUT_TRANSFORM_180 ||
-		transform == WL_OUTPUT_TRANSFORM_90 || transform == WL_OUTPUT_TRANSFORM_FLIPPED_180 ||
-		transform == WL_OUTPUT_TRANSFORM_FLIPPED_270;
-	reverse_y ^= y_invert;
+	bool reverse_x = flip_x(transform);
+	bool reverse_y = flip_y(transform) ^ y_invert;
 
 	if (reverse_x) {
 		src += (width - 1) * bpp;

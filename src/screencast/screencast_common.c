@@ -10,6 +10,7 @@
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
 
 #include "logger.h"
+#include "gpu_transform.h"
 
 void randname(char *buf) {
 	struct timespec ts;
@@ -37,7 +38,11 @@ struct gbm_device *xdpw_gbm_device_create(drmDevice *device) {
 		return NULL;
 	}
 
-	return gbm_create_device(fd);
+	struct gbm_device *gbm = gbm_create_device(fd);
+	if (!gbm) {
+		close(fd);
+	}
+	return gbm;
 }
 
 void xdpw_gbm_device_update(struct xdpw_screencast_instance *cast) {
@@ -104,17 +109,8 @@ static struct wl_buffer *import_wl_shm_buffer(struct xdpw_screencast_instance *c
 }
 
 bool xdpw_transform_required(struct xdpw_screencast_instance *cast) {
-	if (!cast->target->output || (cast->current_frame.transformation == WL_OUTPUT_TRANSFORM_NORMAL &&
-			!cast->current_frame.y_invert)) {
-		return false;
-	}
-	struct xdpw_shm_format *fmt;
-	wl_array_for_each(fmt, &cast->current_constraints.shm_formats) {
-		if (xdpw_bpp_from_drm_fourcc(fmt->fourcc) > 0) {
-			return true;
-		}
-	}
-	return false;
+	return cast->target->output && (cast->current_frame.transformation != WL_OUTPUT_TRANSFORM_NORMAL ||
+		cast->current_frame.y_invert);
 }
 
 struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
@@ -132,21 +128,27 @@ struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 
 	switch (buffer_type) {
 	case WL_SHM:;
-		struct xdpw_shm_format *fmt;
-		bool found = false;
-		wl_array_for_each(fmt, &cast->current_constraints.shm_formats) {
-			if (fmt->fourcc == format) {
-				found = true;
+		// PipeWire may select the opaque alias advertised for an alpha format.
+		// The compositor still requires its original fourcc and stride.
+		struct xdpw_shm_format *candidate, *fmt = NULL;
+		wl_array_for_each(candidate, &cast->current_constraints.shm_formats) {
+			if (candidate->fourcc == format) {
+				fmt = candidate;
 				break;
 			}
+			if (xdpw_format_pw_strip_alpha(xdpw_format_pw_from_drm_fourcc(candidate->fourcc)) ==
+					cast->pwr_format.format) {
+				fmt = candidate;
+			}
 		}
-		if (!found) {
+		if (!fmt) {
 			logprint(ERROR, "xdpw: unable to find format: %d", format);
 			xdpw_buffer_destroy(buffer);
 			return NULL;
-
 		}
 
+		format = fmt->fourcc;
+		buffer->format = format;
 		if (!buffer->height || !fmt->stride || fmt->stride > INT32_MAX / buffer->height) {
 			xdpw_buffer_destroy(buffer);
 			return NULL;
@@ -226,6 +228,9 @@ struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 			return NULL;
 		}
 		buffer->plane_count = gbm_bo_get_plane_count(bo);
+		for (int plane = 0; plane < buffer->plane_count; plane++) {
+			buffer->fd[plane] = -1;
+		}
 
 		struct zwp_linux_buffer_params_v1 *params;
 		params = zwp_linux_dmabuf_v1_create_params(cast->ctx->linux_dmabuf);
@@ -236,7 +241,9 @@ struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 			return NULL;
 		}
 
-		buffer->modifier = gbm_bo_get_modifier(bo);
+		// Keep implicit negotiation implicit even when GBM reports an explicit
+		// layout. The compositor may only have offered DRM_FORMAT_MOD_INVALID.
+		buffer->modifier = cast->pwr_format.modifier;
 		for (int plane = 0; plane < buffer->plane_count; plane++) {
 			buffer->size[plane] = 0;
 			buffer->stride[plane] = gbm_bo_get_stride_for_plane(bo, plane);
@@ -266,12 +273,18 @@ struct xdpw_buffer *xdpw_buffer_create(struct xdpw_screencast_instance *cast,
 			xdpw_buffer_destroy(buffer);
 			return NULL;
 		}
+		if (xdpw_transform_required(cast) && !xdpw_gpu_attach(cast, buffer)) {
+			logprint(WARN, "screencast: DMA-BUF transform setup failed");
+			xdpw_buffer_destroy(buffer);
+			return NULL;
+		}
 	}
 
 	return buffer;
 }
 
 void xdpw_buffer_destroy(struct xdpw_buffer *buffer) {
+	xdpw_gpu_detach(buffer);
 	if (buffer->capture && buffer->capture != MAP_FAILED) {
 		munmap(buffer->capture, buffer->stride[0] * buffer->height);
 	}

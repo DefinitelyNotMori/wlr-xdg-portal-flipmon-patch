@@ -208,12 +208,13 @@ static void ext_frame_ready(void *data,
 	}
 
 	struct xdpw_buffer *buffer = cast->current_frame.xdpw_buffer;
-	cast->current_frame.completed = true;
-	xdpw_pwr_enqueue_buffer(cast);
+	// Renegotiating the orientation during enqueue can release this buffer.
 	if (buffer) {
-		// Clear damage for the buffer that was just submitted
 		buffer->damage.size = 0;
 	}
+	cast->capture_failures = 0;
+	cast->current_frame.completed = true;
+	xdpw_pwr_enqueue_buffer(cast);
 	cast->current_frame.damage.size = 0;
 	pw_stream_trigger_process(cast->stream);
 }
@@ -228,22 +229,35 @@ static void ext_frame_failed(void *data,
 		cast->ext_session.frame = NULL;
 	}
 
-	switch (reason) {
-	case EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN:
-		logprint(ERROR, "ext: frame capture failed: unknown reason");
+	if (reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED) {
+		logprint(INFO, "ext: capture session stopped");
 		xdpw_screencast_instance_destroy(cast);
 		return;
-	case EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS:
-		logprint(ERROR, "ext: frame capture failed: buffer constraint mismatch");
-		xdpw_pwr_enqueue_buffer(cast);
-		return;
-	case EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED:
-		logprint(INFO, "ext: frame capture failed: capture session stopped");
-		xdpw_screencast_instance_destroy(cast);
-		return;
-	default:
-		abort();
 	}
+
+	// Both a transient failure and a constraints change allow another capture.
+	// Return the old buffer before asking PipeWire to replace the pool.
+	bool dma = cast->current_frame.xdpw_buffer &&
+		cast->current_frame.xdpw_buffer->buffer_type == DMABUF;
+	xdpw_pwr_enqueue_buffer(cast);
+	cast->current_frame.damage.size = 0;
+	cast->capture_failures++;
+	logprint(WARN, "ext: frame failed (reason %u, attempt %u)", reason, cast->capture_failures);
+	if (dma && !cast->avoid_dmabufs && cast->capture_failures >= 2 &&
+			cast->current_constraints.shm_formats.size > 0) {
+		logprint(WARN, "ext: repeated DMA-BUF capture failure, retrying with SHM");
+		cast->avoid_dmabufs = true;
+		cast->capture_failures = 0;
+		pwr_update_stream_param(cast);
+	} else if (cast->capture_failures >= 3) {
+		logprint(ERROR, "ext: repeated capture failure");
+		xdpw_screencast_instance_destroy(cast);
+		return;
+	} else if (reason == EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_BUFFER_CONSTRAINTS) {
+		pwr_update_stream_param(cast);
+	}
+	// The driver must schedule the next frame even after a failed copy.
+	pw_stream_trigger_process(cast->stream);
 }
 
 static const struct ext_image_copy_capture_frame_v1_listener ext_frame_listener = {

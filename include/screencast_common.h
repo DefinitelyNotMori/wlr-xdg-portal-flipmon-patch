@@ -88,6 +88,9 @@ struct xdpw_buffer {
 	struct wl_array damage;
 
 	struct wl_buffer *buffer;
+	struct xdpw_gpu *gpu;
+	unsigned int texture, framebuffer;
+	uint32_t output_width, output_height;
 	uint8_t *capture;
 	uint8_t *pixels;
 	uint32_t output_stride;
@@ -197,6 +200,9 @@ struct xdpw_screencast_instance {
 	struct xdpw_frame current_frame;
 	struct wl_list buffer_list;
 	bool avoid_dmabufs;
+	unsigned int capture_failures;
+	struct xdpw_buffer *prepared_buffer;
+	struct xdpw_gpu *gpu;
 
 	// pipewire
 	struct pw_stream *stream;

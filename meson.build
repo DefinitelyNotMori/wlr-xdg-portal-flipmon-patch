@@ -30,6 +30,12 @@ wayland_client = dependency('wayland-client')
 wayland_protos = dependency('wayland-protocols', version: '>=1.24')
 iniparser = dependency('inih')
 gbm = dependency('gbm')
+egl = dependency('egl', version: '>=1.5', required: false)
+gles = dependency('glesv2', required: false)
+gpu_transform = egl.found() and gles.found()
+if gpu_transform
+	add_project_arguments('-DHAVE_GPU_TRANSFORM', language: 'c')
+endif
 drm = dependency('libdrm')
 
 epoll = dependency('', required: false)
@@ -65,6 +71,7 @@ xdpw_files = files(
 	'src/screencast/wlr_screencopy.c',
 	'src/screencast/pipewire_screencast.c',
 	'src/screencast/fps_limit.c',
+	'src/screencast/gpu_transform.c',
 	'src/remotedesktop/remotedesktop.c',
 	'src/remotedesktop/remotedesktop_common.c',
 	'src/remotedesktop/virtual_input.c',
@@ -80,6 +87,8 @@ executable(
 		rt,
 		iniparser,
 		gbm,
+		egl,
+		gles,
 		drm,
 		epoll,
 	],
@@ -143,6 +152,7 @@ if scdoc.found()
 endif
 
 summary({
+	'GPU transforms': gpu_transform,
 	'sd-bus provider': sdbus.name(),
 	'systemd service': systemd.found(),
 	'Man pages': scdoc.found(),
@@ -151,4 +161,16 @@ summary({
 test('transform', executable('test-transform', 'tests/transform.c',
 	include_directories: inc,
 	dependencies: wayland_client,
+))
+
+if gpu_transform
+	test('gpu-transform', executable('test-gpu-transform', 'tests/gpu_transform.c',
+		include_directories: inc,
+		dependencies: [wayland_client, egl, gles],
+	))
+endif
+
+test('pipewire-params', executable('test-pipewire-params', 'tests/pipewire_params.c',
+	include_directories: inc,
+	dependencies: [wayland_client, pipewire],
 ))

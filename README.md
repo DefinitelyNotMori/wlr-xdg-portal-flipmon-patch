@@ -9,6 +9,20 @@ Currently it only implements the following portals only and is meant to offload 
 
 Other portals that can be used include `gtk` for many implementations, `gnome-keyring` for the Secret portal.
 
+## Monitor orientation
+
+This fork rotates and mirrors monitor captures before sending them to PipeWire.
+A client that ignores video transform metadata still sees the desktop upright.
+Quarter turns swap the stream width and height. Untransformed monitors and
+window captures keep the direct capture path.
+
+Install EGL 1.5 and OpenGL ES 3 development headers before running Meson to
+enable GPU transforms (Debian packages `libegl-dev` and `libgles-dev`).
+Check for `GPU transforms: YES` in the build summary. The GPU path requires
+a compatible single-plane linear RGB DMA-BUF and EGL import support. When
+unavailable, the portal uses software conversion if the compositor offers
+a supported shared-memory format.
+
 ## Building
 
 ```sh
